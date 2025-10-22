@@ -593,11 +593,7 @@ export default class EncryptAllPlugin extends Plugin {
     async decryptFile(file: TFile) {
         let progressBar: ProgressBar | null = null;
         try {
-            progressBar = new ProgressBar(this.app, {
-                title: '临时解密中...',
-                text: '正在临时解密文件...',
-                progress: 0
-            });
+            progressBar = new ProgressBar(this.app, { title: '临时解密中...', text: '正在临时解密文件...', progress: 0 });
             progressBar.open();
 
             const password = await new Promise<string | null>((resolve) => {
@@ -628,37 +624,72 @@ export default class EncryptAllPlugin extends Plugin {
             this.passwordCache.set(file.path, password);  // 保存密码到缓存
             this.fileStatusCache.set(file.path, false);
             this.updateStatusBar();
+            console.log(`[EncryptAll] 临时解密文件 ${file.path}，设置缓存状态为未加密`);
 
-            // 立即添加空闲计时器，无论文件是否处于激活状态
+            // 确保移除任何可能存在的旧计时器
+            if (this.idleTimers.has(file.path)) {
+                clearTimeout(this.idleTimers.get(file.path));
+                this.idleTimers.delete(file.path);
+                console.log(`[EncryptAll] 移除文件 ${file.path} 的旧空闲计时器`);
+            }
+            
+            // 立即添加新的空闲计时器，无论文件是否处于激活状态
             const timer = setTimeout(async () => {
                 // 确保计时器被移除
                 this.idleTimers.delete(file.path);
                 
-                if (this.encryptingFiles.has(file.path)) return;
+                console.log(`[EncryptAll] 文件 ${file.path} 空闲计时器触发`);
+                
+                if (this.encryptingFiles.has(file.path)) {
+                    console.log(`[EncryptAll] 文件 ${file.path} 正在加密中，跳过自动加密`);
+                    return;
+                }
+                
+                // 检查文件是否仍然存在
+                const currentFile = this.app.vault.getAbstractFileByPath(file.path);
+                if (!(currentFile instanceof TFile)) {
+                    console.log(`[EncryptAll] 文件 ${file.path} 不存在或已被移除，跳过自动加密`);
+                    return;
+                }
+                
+                // 检查文件内容是否仍然未加密
+                let content: string;
+                try {
+                    content = await this.app.vault.read(currentFile);
+                    if (content.startsWith('ENCRYPTED:')) {
+                        console.log(`[EncryptAll] 文件 ${file.path} 已加密，跳过自动加密`);
+                        return;
+                    }
+                } catch (readError) {
+                    console.error(`[EncryptAll] 读取文件 ${file.path} 失败:`, readError);
+                    return;
+                }
+                
+                // 检查是否还有密码缓存
+                const cachedPassword = this.passwordCache.get(file.path);
+                if (!cachedPassword) {
+                    console.log(`[EncryptAll] 文件 ${file.path} 密码缓存不存在，跳过自动加密`);
+                    return;
+                }
                 
                 new Notice(`文件 ${file.basename} 已空闲超过 ${this.settings.autoEncryptTimeout} 秒，将在3秒后自动加密`);
                 await new Promise(resolve => setTimeout(resolve, 3000));
                 
-                // 只要文件未加密就执行加密
-                const currentFile = this.app.vault.getAbstractFileByPath(file.path);
-                if (currentFile instanceof TFile) {
-                    try {
-                        const content = await this.app.vault.read(currentFile);
-                        if (!content.startsWith('ENCRYPTED:')) {
-                            const cachedPassword = this.passwordCache.get(file.path);
-                            if (cachedPassword) {
-                                console.log(`[EncryptAll] 文件 ${file.path} 临时解密后空闲超时，开始自动加密`);
-                                await this.encryptFileWithPassword(currentFile, cachedPassword);
-                            }
-                        }
-                    } catch (error) {
-                        console.error(`[EncryptAll] 自动加密文件 ${file.path} 失败:`, error);
+                console.log(`[EncryptAll] 文件 ${file.path} 临时解密后空闲超时，开始自动加密`);
+                try {
+                    // 再次检查文件状态，防止在等待期间状态变化
+                    const updatedContent = await this.app.vault.read(currentFile);
+                    if (!updatedContent.startsWith('ENCRYPTED:')) {
+                        await this.encryptFileWithPassword(currentFile, cachedPassword);
                     }
+                } catch (encryptError) {
+                    console.error(`[EncryptAll] 自动加密文件 ${file.path} 失败:`, encryptError);
+                    new Notice(`自动加密失败: ${encryptError.message}`);
                 }
             }, this.settings.autoEncryptTimeout * 1000);
             
             this.idleTimers.set(file.path, timer);
-            console.log(`[EncryptAll] 为临时解密的文件 ${file.path} 设置了空闲计时器`);
+            console.log(`[EncryptAll] 为临时解密的文件 ${file.path} 设置了空闲计时器，超时时间: ${this.settings.autoEncryptTimeout} 秒`);
         } catch (error) {
             console.error('[EncryptAll] Temporary decryption error:', error);
             // 根据错误类型给出不同的友好提示
