@@ -73,8 +73,8 @@ export default class EncryptAllPlugin extends Plugin {
         });
 
         this.addCommand({
-            id: 'decrypt-file',
-            name: getLanguage(this.settings.language).encrypt.menu.decrypt,
+            id: 'decrypt-file-temporarily',
+            name: '临时解密文件',
             callback: async () => {
                 const file = this.app.workspace.getActiveFile();
                 if (file instanceof TFile) {
@@ -82,6 +82,25 @@ export default class EncryptAllPlugin extends Plugin {
                         const content = await this.app.vault.read(file);
                         if (content.startsWith('ENCRYPTED:')) {
                             await this.decryptFile(file);
+                            this.fileStatusCache.set(file.path, false);
+                        }
+                    } catch (error) {
+                        console.error('[EncryptAll] Error reading file:', error);
+                    }
+                }
+            }
+        });
+
+        this.addCommand({
+            id: 'decrypt-file-permanently',
+            name: '完全解密文件',
+            callback: async () => {
+                const file = this.app.workspace.getActiveFile();
+                if (file instanceof TFile) {
+                    try {
+                        const content = await this.app.vault.read(file);
+                        if (content.startsWith('ENCRYPTED:')) {
+                            await this.decryptFilePermanently(file);
                             this.fileStatusCache.set(file.path, false);
                         }
                     } catch (error) {
@@ -272,15 +291,30 @@ export default class EncryptAllPlugin extends Plugin {
                     const t = getLanguage(this.settings.language).encrypt;
                     
                     if (isEncrypted) {
+                        // 临时解密选项（会自动加密）
                         menu.addItem((item) => {
                             item
-                                .setTitle(t.menu.decrypt)
+                                .setTitle('临时解密文件')
                                 .setIcon('unlock')
                                 .onClick(async () => {
                                     try {
                                         await this.decryptFile(file);
                                     } catch (error) {
-                                        console.error('[EncryptAll] Error decrypting file:', error);
+                                        console.error('[EncryptAll] Error decrypting file temporarily:', error);
+                                    }
+                                });
+                        });
+                        
+                        // 完全解密选项（不会自动加密）
+                        menu.addItem((item) => {
+                            item
+                                .setTitle('解密文件')
+                                .setIcon('key')
+                                .onClick(async () => {
+                                    try {
+                                        await this.decryptFilePermanently(file);
+                                    } catch (error) {
+                                        console.error('[EncryptAll] Error decrypting file permanently:', error);
                                     }
                                 });
                         });
@@ -536,12 +570,16 @@ export default class EncryptAllPlugin extends Plugin {
      * 解密文件
      * @param file 要解密的文件
      */
+    /**
+     * 临时解密文件（会自动加密）
+     * @param file 要解密的文件
+     */
     async decryptFile(file: TFile) {
         let progressBar: ProgressBar | null = null;
         try {
             progressBar = new ProgressBar(this.app, {
-                title: '解密中...',
-                text: '正在解密文件...',
+                title: '临时解密中...',
+                text: '正在临时解密文件...',
                 progress: 0
             });
             progressBar.open();
@@ -563,11 +601,11 @@ export default class EncryptAllPlugin extends Plugin {
             });
             progressBar.updateProgress(95, '正在写入解密内容...');
             await this.fileManager.writeDecryptedContent(file, decryptedContent, tempFiles);
-            progressBar.updateProgress(100, '解密完成');
+            progressBar.updateProgress(100, '临时解密完成');
             progressBar.close();
 
             const attachmentsCount = Object.keys(mapObj).length;
-            new Notice(`解密成功！\n共解密 ${attachmentsCount} 个附件。\n请确保已妥善备份解密后的文件和附件。`, 5000);
+            new Notice(`临时解密成功！\n共解密 ${attachmentsCount} 个附件。\n文件将在空闲超时后自动重新加密。`, 5000);
 
             // 更新缓存状态
             this.encryptedFiles.delete(file.path);
@@ -618,6 +656,73 @@ export default class EncryptAllPlugin extends Plugin {
                 }, this.settings.autoEncryptTimeout * 1000);
                 this.idleTimers.set(file.path, timer);
             }
+        } catch (error) {
+            console.error('[EncryptAll] Temporary decryption error:', error);
+            // 根据错误类型给出不同的友好提示
+            if (error.message.includes('Failed to execute \'atob\'')) {
+                new Notice('临时解密失败：密码错误，请检查后重试');
+            } else if (error.message.includes('File is not encrypted')) {
+                // 如果文件已经解密，更新缓存状态
+                this.fileStatusCache.set(file.path, false);
+                new Notice('文件已经解密');
+            } else {
+                new Notice('临时解密失败：' + error.message);
+            }
+        } finally {
+            progressBar?.close();
+        }
+    }
+
+    /**
+     * 完全解密文件（不会自动加密）
+     * @param file 要解密的文件
+     */
+    async decryptFilePermanently(file: TFile) {
+        let progressBar: ProgressBar | null = null;
+        try {
+            progressBar = new ProgressBar(this.app, {
+                title: '完全解密中...',
+                text: '正在完全解密文件...',
+                progress: 0
+            });
+            progressBar.open();
+
+            const password = await new Promise<string | null>((resolve) => {
+                new PasswordModal(this.app, this, '请输入解密密码', (result) => {
+                    resolve(result);
+                }).open();
+            });
+
+            if (!password) {
+                progressBar.close();
+                return;
+            }
+
+            progressBar.updateProgress(5, '正在解密文件内容...');
+            const { decryptedContent, tempFiles, mapObj } = await this.fileManager.decryptFileWithAttachments(file, password, (progress, text) => {
+                progressBar?.updateProgress(5 + Math.floor(progress * 0.9), text);
+            });
+            progressBar.updateProgress(95, '正在写入解密内容...');
+            await this.fileManager.writeDecryptedContent(file, decryptedContent, tempFiles);
+            progressBar.updateProgress(100, '完全解密完成');
+            progressBar.close();
+
+            const attachmentsCount = Object.keys(mapObj).length;
+            new Notice(`完全解密成功！\n共解密 ${attachmentsCount} 个附件。\n文件将保持解密状态，不会自动加密。`, 5000);
+
+            // 更新缓存状态
+            this.encryptedFiles.delete(file.path);
+            // 不保存密码到缓存，避免自动加密
+            if (this.passwordCache.has(file.path)) {
+                this.passwordCache.delete(file.path);
+            }
+            // 清除可能存在的计时器
+            if (this.idleTimers.has(file.path)) {
+                clearTimeout(this.idleTimers.get(file.path));
+                this.idleTimers.delete(file.path);
+            }
+            this.fileStatusCache.set(file.path, false);
+            this.updateStatusBar();
         } catch (error) {
             console.error('[EncryptAll] Decryption error:', error);
             // 根据错误类型给出不同的友好提示

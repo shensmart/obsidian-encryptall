@@ -28,17 +28,31 @@ export class EncryptMenu {
             // console.log(`[EncryptAll] File ${file.path} is ${isEncrypted ? 'encrypted' : 'not encrypted'}`);
             
             if (isEncrypted) {
-                // 如果文件已加密，只显示解密选项
-                // console.log(`[EncryptAll] Adding decrypt menu item for file: ${file.path}`);
+                // 如果文件已加密，显示临时解密和完全解密选项
+                // 临时解密选项（会自动加密）
                 menu.addItem((item) => {
                     item
-                        .setTitle('Decrypt file')
+                        .setTitle('临时解密文件')
                         .setIcon('unlock')
                         .onClick(async () => {
                             try {
                                 await this.plugin.decryptFile(file);
                             } catch (error) {
-                                console.error('[EncryptAll] Error decrypting file:', error);
+                                console.error('[EncryptAll] Error decrypting file temporarily:', error);
+                            }
+                        });
+                });
+                
+                // 完全解密选项（不会自动加密）
+                menu.addItem((item) => {
+                    item
+                        .setTitle('解密文件')
+                        .setIcon('key')
+                        .onClick(async () => {
+                            try {
+                                await this.plugin.decryptFilePermanently(file);
+                            } catch (error) {
+                                console.error('[EncryptAll] Error decrypting file permanently:', error);
                             }
                         });
                 });
@@ -63,4 +77,4 @@ export class EncryptMenu {
             throw error;
         }
     }
-} 
+}
