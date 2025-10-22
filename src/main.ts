@@ -617,7 +617,7 @@ export default class EncryptAllPlugin extends Plugin {
             progressBar.close();
 
             const attachmentsCount = Object.keys(mapObj).length;
-            new Notice(`临时解密成功！\n共解密 ${attachmentsCount} 个附件。\n文件将在空闲超时后自动重新加密。`, 5000);
+            new Notice(`临时解密成功！\n共解密 ${attachmentsCount} 个附件。\n文件将在 ${this.settings.autoEncryptTimeout} 秒后自动重新加密。`, 5000);
 
             // 更新缓存状态
             this.encryptedFiles.delete(file.path);
