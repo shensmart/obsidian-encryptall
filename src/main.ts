@@ -112,13 +112,17 @@ export default class EncryptAllPlugin extends Plugin {
 
         // 注册编辑器变化事件
         this.registerEvent(
-            this.app.workspace.on('editor-change', (editor, view) => {
+            this.app.workspace.on('editor-change', async (editor, view) => {
                 if (!view || !(view instanceof MarkdownView) || !view.file) return;
                 const file = view.file;
-                if (this.isEncrypted(file.path)) return;
-                // 检查是否有缓存密码
+                
+                // 优先使用缓存状态判断文件是否加密
+                if (this.fileStatusCache.get(file.path)) return;
+                
+                // 检查是否有缓存密码（临时解密后应该有密码缓存）
                 const cachedPassword = this.passwordCache.get(file.path);
                 if (!cachedPassword) return;
+                
                 // 重置该文件的空闲计时器
                 if (this.idleTimers.has(file.path)) {
                     console.log(`[EncryptAll] 清除文件 ${file.path} 的空闲计时器`);
@@ -126,12 +130,16 @@ export default class EncryptAllPlugin extends Plugin {
                 }
                 console.log(`[EncryptAll] 添加文件 ${file.path} 的空闲计时器`);
                 this.idleTimers.set(file.path, setTimeout(async () => {
+                    // 确保计时器被移除
+                    this.idleTimers.delete(file.path);
+                    
                     // 检查文件是否仍然存在且未加密
                     const currentFile = this.app.vault.getAbstractFileByPath(file.path);
                     if (currentFile instanceof TFile) {
                         try {
                             const content = await this.app.vault.read(currentFile);
                             if (!content.startsWith('ENCRYPTED:')) {
+                                console.log(`[EncryptAll] 文件 ${file.path} 空闲超时，开始自动加密`);
                                 await this.encryptFileWithPassword(currentFile, cachedPassword);
                             }
                         } catch (error) {
@@ -147,13 +155,17 @@ export default class EncryptAllPlugin extends Plugin {
 
         // 注册标签页切换事件
         this.registerEvent(
-            this.app.workspace.on('active-leaf-change', (leaf) => {
+            this.app.workspace.on('active-leaf-change', async (leaf) => {
                 if (!leaf || !(leaf.view instanceof MarkdownView) || !leaf.view.file) return;
                 const file = leaf.view.file;
-                if (this.isEncrypted(file.path)) return;
-                // 检查是否有缓存密码
+                
+                // 优先使用缓存状态判断文件是否加密
+                if (this.fileStatusCache.get(file.path)) return;
+                
+                // 检查是否有缓存密码（临时解密后应该有密码缓存）
                 const cachedPassword = this.passwordCache.get(file.path);
                 if (!cachedPassword) return;
+                
                 // 重置该文件的空闲计时器
                 if (this.idleTimers.has(file.path)) {
                     console.log(`[EncryptAll] 清除文件 ${file.path} 的空闲计时器`);
@@ -161,12 +173,16 @@ export default class EncryptAllPlugin extends Plugin {
                 }
                 console.log(`[EncryptAll] 添加文件 ${file.path} 的空闲计时器`);
                 this.idleTimers.set(file.path, setTimeout(async () => {
+                    // 确保计时器被移除
+                    this.idleTimers.delete(file.path);
+                    
                     // 检查文件是否仍然存在且未加密
                     const currentFile = this.app.vault.getAbstractFileByPath(file.path);
                     if (currentFile instanceof TFile) {
                         try {
                             const content = await this.app.vault.read(currentFile);
                             if (!content.startsWith('ENCRYPTED:')) {
+                                console.log(`[EncryptAll] 文件 ${file.path} 空闲超时，开始自动加密`);
                                 await this.encryptFileWithPassword(currentFile, cachedPassword);
                             }
                         } catch (error) {
@@ -613,49 +629,36 @@ export default class EncryptAllPlugin extends Plugin {
             this.fileStatusCache.set(file.path, false);
             this.updateStatusBar();
 
-            // 如果文档是激活状态但未获得输入焦点，则立即添加空闲计时器
-            const activeLeaf = this.app.workspace.activeLeaf;
-            if (activeLeaf?.view instanceof MarkdownView && activeLeaf.view.file?.path === file.path) {
-                // 设置新的计时器
-                const timer = setTimeout(async () => {
-                    this.idleTimers.delete(file.path);
-                    if (this.encryptingFiles.has(file.path)) return;
-                    new Notice(`文件 ${file.basename} 已空闲超过 ${this.settings.autoEncryptTimeout} 秒，将在3秒后自动加密`);
-                    await new Promise(resolve => setTimeout(resolve, 3000));
-                    // 只要文件未加密就执行加密，不再判断是否为当前激活文件
-                    const currentFile = this.app.vault.getAbstractFileByPath(file.path);
-                    if (currentFile instanceof TFile) {
+            // 立即添加空闲计时器，无论文件是否处于激活状态
+            const timer = setTimeout(async () => {
+                // 确保计时器被移除
+                this.idleTimers.delete(file.path);
+                
+                if (this.encryptingFiles.has(file.path)) return;
+                
+                new Notice(`文件 ${file.basename} 已空闲超过 ${this.settings.autoEncryptTimeout} 秒，将在3秒后自动加密`);
+                await new Promise(resolve => setTimeout(resolve, 3000));
+                
+                // 只要文件未加密就执行加密
+                const currentFile = this.app.vault.getAbstractFileByPath(file.path);
+                if (currentFile instanceof TFile) {
+                    try {
                         const content = await this.app.vault.read(currentFile);
                         if (!content.startsWith('ENCRYPTED:')) {
                             const cachedPassword = this.passwordCache.get(file.path);
                             if (cachedPassword) {
+                                console.log(`[EncryptAll] 文件 ${file.path} 临时解密后空闲超时，开始自动加密`);
                                 await this.encryptFileWithPassword(currentFile, cachedPassword);
                             }
                         }
+                    } catch (error) {
+                        console.error(`[EncryptAll] 自动加密文件 ${file.path} 失败:`, error);
                     }
-                }, this.settings.autoEncryptTimeout * 1000);
-                this.idleTimers.set(file.path, timer);
-            } else {
-                // 如果文件未激活，也添加计时器
-                const timer = setTimeout(async () => {
-                    this.idleTimers.delete(file.path);
-                    if (this.encryptingFiles.has(file.path)) return;
-                    new Notice(`文件 ${file.basename} 已空闲超过 ${this.settings.autoEncryptTimeout} 秒，将在3秒后自动加密`);
-                    await new Promise(resolve => setTimeout(resolve, 3000));
-                    // 只要文件未加密就执行加密，不再判断是否为当前激活文件
-                    const currentFile = this.app.vault.getAbstractFileByPath(file.path);
-                    if (currentFile instanceof TFile) {
-                        const content = await this.app.vault.read(currentFile);
-                        if (!content.startsWith('ENCRYPTED:')) {
-                            const cachedPassword = this.passwordCache.get(file.path);
-                            if (cachedPassword) {
-                                await this.encryptFileWithPassword(currentFile, cachedPassword);
-                            }
-                        }
-                    }
-                }, this.settings.autoEncryptTimeout * 1000);
-                this.idleTimers.set(file.path, timer);
-            }
+                }
+            }, this.settings.autoEncryptTimeout * 1000);
+            
+            this.idleTimers.set(file.path, timer);
+            console.log(`[EncryptAll] 为临时解密的文件 ${file.path} 设置了空闲计时器`);
         } catch (error) {
             console.error('[EncryptAll] Temporary decryption error:', error);
             // 根据错误类型给出不同的友好提示
@@ -740,7 +743,26 @@ export default class EncryptAllPlugin extends Plugin {
         }
     }
 
+    private async isFileEncrypted(filePath: string): Promise<boolean> {
+        try {
+            const file = this.app.vault.getAbstractFileByPath(filePath);
+            if (file instanceof TFile) {
+                const content = await this.app.vault.read(file);
+                return content.startsWith('ENCRYPTED:');
+            }
+        } catch (error) {
+            console.error('[EncryptAll] Error checking file encryption status:', error);
+        }
+        return false;
+    }
+    
+    // 用于事件处理中的同步检查，优先使用缓存状态
     private isEncrypted(filePath: string): boolean {
+        // 优先使用缓存状态
+        if (this.fileStatusCache.has(filePath)) {
+            return this.fileStatusCache.get(filePath) || false;
+        }
+        // 后备方案：检查文件名（不推荐，但保持兼容性）
         return this.app.vault.getAbstractFileByPath(filePath)?.name.startsWith('ENCRYPTED:') || false;
     }
 
