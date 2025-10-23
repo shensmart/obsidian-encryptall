@@ -331,7 +331,7 @@ export class FileManager {
                     await this.app.fileManager.trashFile(originalFile);
                 }
                 const encryptedBuffer = fs.readFileSync(tempPath);
-                await this.app.vault.createBinary(encryptedPath, encryptedBuffer);
+                await this.app.vault.createBinary(encryptedPath, encryptedBuffer.buffer);
                 fs.unlinkSync(tempPath);
             }
             await this.cleanupAllTempFiles();
@@ -457,8 +457,8 @@ export class FileManager {
                         await this.app.fileManager.trashFile(existingFile);
                     }
                     
-                    // 创建解密后的附件
-                    await this.app.vault.createBinary(originalPath, decryptedBuffer);
+                    // 创建解密后的附件 - 使用.buffer将Buffer转换为ArrayBuffer
+                    await this.app.vault.createBinary(originalPath, decryptedBuffer.buffer);
                     successfullyCreatedAttachments.push(originalPath);
                     
                     // 只有在成功创建解密附件后，才删除加密附件
