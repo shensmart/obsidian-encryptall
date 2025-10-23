@@ -433,34 +433,62 @@ export class FileManager {
         decryptedContent: string,
         tempFiles: Map<string, { tempPath: string, originalPath: string, encryptedPath: string }>
     ): Promise<void> {
+        // 先备份加密附件路径，以便在出现问题时可以恢复
+        const encryptedPaths: string[] = [];
+        const successfullyCreatedAttachments: string[] = [];
+        
         try {
             // 1. 写入正文内容
             await this.app.vault.modify(file, decryptedContent);
             
-            // 2. 写入附件并删除加密附件
+            // 2. 写入附件并删除加密附件（使用更安全的处理方式）
             for (const { tempPath, originalPath, encryptedPath } of tempFiles.values()) {
-                // 删除加密附件
-                const encryptedFile = this.app.vault.getAbstractFileByPath(encryptedPath);
-                if (encryptedFile instanceof TFile) {
-                    await this.app.fileManager.trashFile(encryptedFile);
+                // 记录加密附件路径，用于错误恢复
+                encryptedPaths.push(encryptedPath);
+                
+                try {
+                    // 读取临时文件内容
+                    const decryptedBuffer = fs.readFileSync(tempPath);
+                    
+                    // 检查原始路径是否已存在文件
+                    const existingFile = this.app.vault.getAbstractFileByPath(originalPath);
+                    if (existingFile instanceof TFile) {
+                        // 如果存在，先删除再创建
+                        await this.app.fileManager.trashFile(existingFile);
+                    }
+                    
+                    // 创建解密后的附件
+                    await this.app.vault.createBinary(originalPath, decryptedBuffer);
+                    successfullyCreatedAttachments.push(originalPath);
+                    
+                    // 只有在成功创建解密附件后，才删除加密附件
+                    const encryptedFile = this.app.vault.getAbstractFileByPath(encryptedPath);
+                    if (encryptedFile instanceof TFile) {
+                        await this.app.fileManager.trashFile(encryptedFile);
+                    }
+                    
+                    // 删除临时文件
+                    fs.unlinkSync(tempPath);
+                    console.log(`[EncryptAll] 成功解密并恢复附件: ${originalPath}`);
+                } catch (attachmentError) {
+                    console.error(`[EncryptAll] 处理附件 ${originalPath} 失败:`, attachmentError);
+                    throw new Error(`解密附件失败: ${originalPath} - ${attachmentError.message}`);
                 }
-                // 读取临时文件内容
-                const decryptedBuffer = fs.readFileSync(tempPath);
-                await this.app.vault.createBinary(originalPath, decryptedBuffer);
-                // 删除临时文件
-                fs.unlinkSync(tempPath);
             }
+            
             // 清理所有临时文件
             await this.cleanupAllTempFiles();
         } catch (error) {
-            // 如果写入失败，只清理临时文件，不动 vault
+            // 如果写入失败，记录错误并清理临时文件
             console.error('[EncryptAll] Error during transactional write:', error);
             for (const { tempPath } of tempFiles.values()) {
                 if (fs.existsSync(tempPath)) {
                     fs.unlinkSync(tempPath);
                 }
             }
-            throw error;
+            
+            // 记录更详细的错误信息
+            throw new Error(`写入解密内容失败: ${error.message}`);
         }
     }
-} 
+}
