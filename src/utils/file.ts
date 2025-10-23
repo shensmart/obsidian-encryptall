@@ -21,7 +21,7 @@ import * as os from 'os';
  * @param encryptedName 加密后的文件名
  * @returns 加密后的完整路径
  */
-function getEncryptedPath(originalPath: string, encryptedName: string): string {
+function getAttachmentEncryptedPath(originalPath: string, encryptedName: string): string {
     const parentPath = path.dirname(originalPath);
     return path.join(parentPath, encryptedName);
 }
@@ -294,7 +294,7 @@ export class FileManager {
                         continue;
                     }
                     const encryptedName = generateRandomFileName(file.basename);
-                    const encryptedAttachmentPath = getEncryptedPath(attachment.path, encryptedName);
+                    const encryptedAttachmentPath = getAttachmentEncryptedPath(attachment.path, encryptedName);
                     const tempPath = path.join(os.tmpdir(), encryptedName);
                     const attachmentData = await this.app.vault.readBinary(attachment);
                     const encryptedData = await encryptBinary(attachmentData, password);
