@@ -251,15 +251,30 @@ export class FileManager {
      * @returns 更新后的内容
      */
     public updateAttachmentLinks(content: string, oldName: string, newName: string): string {
-        // 处理 ![[文件名]] 格式
-        const wikiLinkRegex = new RegExp(`!\\[\\[${oldName}\\]\\]`, 'g');
-        content = content.replace(wikiLinkRegex, `![[${newName}]]`);
+        // 处理 ![[路径/文件名]] 格式 - 保留路径，只替换文件名部分
+        const wikiLinkRegex = new RegExp(`!\[\[(.*?\/${oldName}|${oldName})\]\]`, 'g');
+        content = content.replace(wikiLinkRegex, (match, path) => {
+            // 如果路径包含目录，只替换文件名部分
+            if (path.includes('/')) {
+                const pathParts = path.split('/');
+                pathParts[pathParts.length - 1] = newName;
+                return `![[${pathParts.join('/')}]]`;
+            }
+            return `![[${newName}]]`;
+        });
         
-        // 处理 ![描述](路径) 格式
-        const markdownLinkRegex = new RegExp(`!\\[.*?\\]\\(${oldName}\\)`, 'g');
-        content = content.replace(markdownLinkRegex, (match, p1) => {
+        // 处理 ![描述](路径/文件名) 格式 - 保留路径，只替换文件名部分
+        const markdownLinkRegex = new RegExp(`!\[.*?\]\((.*?\/${oldName}|${oldName})\)`, 'g');
+        content = content.replace(markdownLinkRegex, (match, path) => {
             // 保持原有的描述文本
             const description = match.match(/!\[(.*?)\]/)?.[1] || '';
+            
+            // 如果路径包含目录，只替换文件名部分
+            if (path.includes('/')) {
+                const pathParts = path.split('/');
+                pathParts[pathParts.length - 1] = newName;
+                return `![${description}](${pathParts.join('/')})`;
+            }
             return `![${description}](${newName})`;
         });
         
