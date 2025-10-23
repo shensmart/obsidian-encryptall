@@ -250,9 +250,17 @@ export class FileManager {
      * @param newName 新文件名
      * @returns 更新后的内容
      */
+    // 转义正则表达式中的特殊字符
+    private escapeRegExp(string: string): string {
+        return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
     public updateAttachmentLinks(content: string, oldName: string, newName: string): string {
+        // 转义文件名中的特殊字符
+        const escapedOldName = this.escapeRegExp(oldName);
+        
         // 处理 ![[路径/文件名]] 格式 - 保留路径，只替换文件名部分
-        const wikiLinkRegex = new RegExp(`!\[\[(.*?\/${oldName}|${oldName})\]\]`, 'g');
+        const wikiLinkRegex = new RegExp(`!\\[\\[(.*?\\/${escapedOldName}|${escapedOldName})\\]\\]`, 'g');
         content = content.replace(wikiLinkRegex, (match, path) => {
             // 如果路径包含目录，只替换文件名部分
             if (path.includes('/')) {
@@ -264,7 +272,7 @@ export class FileManager {
         });
         
         // 处理 ![描述](路径/文件名) 格式 - 保留路径，只替换文件名部分
-        const markdownLinkRegex = new RegExp(`!\[.*?\]\((.*?\/${oldName}|${oldName})\)`, 'g');
+        const markdownLinkRegex = new RegExp(`!\\[.*?\\]\\((.*?\\/${escapedOldName}|${escapedOldName})\\)`, 'g');
         content = content.replace(markdownLinkRegex, (match, path) => {
             // 保持原有的描述文本
             const description = match.match(/!\[(.*?)\]/)?.[1] || '';
