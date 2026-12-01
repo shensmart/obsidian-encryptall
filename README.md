@@ -1,176 +1,71 @@
-# Obsidian Encrypt All Plugin
+# EncryptAll 2
 
-A plugin for Obsidian that allows you to encrypt your notes and their attachments.
+Obsidian 桌面插件：把 Markdown 正文与附件一起封装为经过认证的密文，在内存中查看、编辑正文，并可完全解密回原路径。
 
-## Contents
-- [English Version](#english-version)
-- [中文版本](#chinese)
+Requires **Obsidian Desktop 1.5.0+**. Version 2 uses authenticated, self-contained encrypted archives. Version 1 files are supported through read-only preview and recovery into a separate directory; their original ciphertext is never overwritten.
 
----
+## 与 1.x 的重要区别
 
-# English Version
+- 新格式为 `ENCRYPTED:2:`，使用 AES-256-GCM、随机 16 字节盐、随机 12 字节 IV、PBKDF2-HMAC-SHA256（600,000 次）。版本、算法、压缩方式和派生参数都经过认证。
+- 正文与全部附件字节保存在同一个加密 `.md` 文件中，原有正文链接不被改写。附件长度与 SHA-256 都会校验，空文件及尾部零字节得到保留。
+- 先完成加密往返验证，并落盘、同步一份加密恢复副本，再通过 `Vault.process` 检查并替换正文。只有内容仍一致且未共享的原附件才会被移入隔离区，校验实际移入的文件后再删除，不进入回收站。
+- 完全解密先检查所有路径冲突，再创建并回读附件，最后替换密文正文。中途失败仍有完整密文，允许重试，绝不删除不同内容的同名文件。
+- 临时解锁不再把明文写回库或系统临时目录。窗口中的正文编辑以密文自动保存；空闲超时会保存并关闭窗口。
+- 新密码必须输入两次，并至少包含 12 个字符。忘记密码仍无法恢复。
 
-## ⚠️ Important Disclaimer
+**旧插件已经写坏的附件不能靠更新保证修复。** 请保留已有密文、回收站和历史备份，先在副本上恢复，核对文件长度、哈希和实际内容。
 
-**PLEASE READ THIS DISCLAIMER CAREFULLY BEFORE USING THIS PLUGIN**
+## 使用
 
-This plugin performs local encryption and decryption of your notes and attachments. While we strive to make the encryption process as reliable as possible, there are inherent risks involved:
+1. 完整备份库后，对 Markdown 笔记执行“加密正文和附件”。等待“加密完成”提示。
+2. 执行“在内存中解锁”，或双击文件列表中的加密笔记。正文在独立窗口中编辑，磁盘正文始终保持密文；图片可在内存中预览，附件可主动导出为明文。
+3. 正文修改约一秒后自动加密保存，也可点击“加密保存”。关闭窗口和自动锁定会等待保存完成。更改链接、代码围栏、注释、HTML 或可能改变引用含义的缩进，请先完全解密：内存编辑器不重新索引附件，遇到这些变动会保守拦截并另存加密草稿。
+4. 需要普通 Obsidian 编辑和附件使用时，执行“完全解密 / 另存旧版恢复副本”。确认后会将正文、附件写成明文，它们可能被同步、备份和索引。
 
-1. **Always backup your files before encryption**
-   - Make a complete backup of your vault, including all notes and attachments
-   - Store your backup in a safe location
-   - Consider using version control or cloud backup services
+如果同步修改与当前编辑冲突，插件不会覆盖其他版本。最新草稿会另存为加密恢复副本，并提示通过恢复命令找回。若磁盘已满等原因导致连恢复副本也无法写入，窗口会保持打开以保留未保存内容。**强制退出可能丢失尚未完成加密保存的最新输入**，应以“已加密保存”状态为准。
 
-2. **Password security is your responsibility**
-   - If you lose your password, there is NO WAY to recover your encrypted content
-   - The plugin author cannot help you recover lost passwords or encrypted content
-   - Store your passwords securely and consider using a password manager
+## 附件范围
 
-3. **Local encryption only**
-   - All encryption/decryption happens locally on your device
-   - The plugin author has no access to your files or passwords
-   - You are solely responsible for the security of your encrypted files
+使用 Obsidian 原生元数据解析与链接定位，支持嵌入链接、普通文件链接、YAML 属性链接、尺寸/别名、编码路径以及不同目录的同名附件。索引未完成或发生更新时，操作会停止，等待索引完成后再试。
 
-4. **No liability**
-   - The plugin author is not responsible for any data loss
-   - The plugin author cannot help recover lost or corrupted files
-   - Use this plugin at your own risk
+为保护其他笔记，加密前会检查 Markdown（包括 YAML 属性）和 Canvas 文件节点中的共享引用，拒绝共享附件、找不到的本地附件、嵌入的 Markdown 笔记，以及 Canvas/Base 文件和隐藏文件/配置目录。普通笔记间的链接不会递归加密。共享附件应先复制为此笔记独用的文件再加密。
 
-By using this plugin, you acknowledge that you understand these risks and accept full responsibility for any consequences of using this plugin.
+只处理 Obsidian 元数据索引识别的文件链接；HTML、自定义插件语法和远程 URL 不属于附件封装范围。每篇笔记的附件总量上限为 **64 MiB**，压缩前完整载荷上限为 **128 MiB**，以限制解压炸弹和内存占用。
 
+若加密在替换正文后被中断，可能留有原始明文附件。再次解锁会提示同路径文件；执行“检查并清理已封装的明文附件”，验证密码后只删除与加密归档完全一致、且没有共享引用的文件。发生更改或冲突会停止，保留文件。
 
-## Features
+移除附件前会先原子改名到插件目录下的 `pending/`，再检查实际文件，避免删除并发写入的新内容。正常结束会删除这一过渡文件；中途退出或检测到并发更改时，它可能保留明文。启动会提示，命令“恢复中断时隔离的明文附件”可将其另存到原目录，不覆盖已有文件。需要备份插件目录时，请同时保全 `pending/`。这一区域只用于安全移除原附件，内存解锁不会创建明文临时文件。
 
-- Encrypt and decrypt files with password protection
-- Auto-encrypt files after a specified timeout
-- Auto-encrypt files when switching to another file after timeout
-- Support for encrypting attachments
-- Support for multiple languages (English and Chinese)
+## 旧格式恢复
 
-## Installation
+1. 输入原密码；通常选择 SHA-256。只有早期基于 CryptoJS 4.1 的附件需要选择 SHA-1。
+2. 旧格式预览只读。完整映射中的附件会逐个尝试恢复，不依赖正文中能否找到附件链接。
+3. 执行完全解密，会在独立的 `EncryptAll-recovered-*` 目录另存正文及可恢复附件。原笔记与原密文附件保持不变。
+4. 缺失或损坏的附件会明确提示，正文仍可单独挽救。旧附件没有认证标签，即使填充校验通过也不能证明内容完整，必须人工检查恢复结果。
+5. 确认恢复结果后，再将恢复的笔记加密成新格式。不要用新格式密文直接替换唯一的旧密文副本。
 
-1. Open Obsidian Settings
-2. Go to Community Plugins
-3. Turn off Safe Mode
-4. Click Browse and search for "Encrypt All"
-5. Click Install
-6. Enable the plugin
+## 加密恢复副本
 
-## Usage
+副本位于插件目录下的 `recovery/`，通常为 `.obsidian/plugins/encryptall/recovery/`。内容是完整的认证密文，不保存密码或明文附件。备份记录包含原笔记路径和创建时间，文件名与库目录结构并不保密。
 
-1. Right-click on a file in the file explorer
-2. Select "Encrypt file" or "Decrypt file"
-3. Enter your password
-4. The file will be encrypted/decrypted
+命令“从加密恢复副本另存笔记”会按时间列出恢复点，并另存为 `*.recovered-*.md`，不会覆盖当前笔记。选择恢复后的密文文件，再输入密码查看或完全解密。
 
-## Settings
+**每次加密保存都会保留一个恢复点，不自动清理。** 大附件和频繁编辑会增加磁盘使用量；在确认当前文件及独立备份可恢复后，可自行归档或删除不再需要的旧恢复点。卸载插件前请一起备份 recovery 目录。
 
-- **Auto Encrypt Timeout**: Timeout in seconds before auto-encrypting files
-- **Language**: Select your preferred language (English or Chinese)
+插件无法撤回历史回收站、同步版本、文件系统快照或已有备份中的明文，也不提供对其他同权限插件的内存隔离。
 
-## Support
+## 开发与验证
 
-If you find this plugin helpful, please consider supporting my work! Your support helps me continue developing and improving this plugin.
+```sh
+npm ci --ignore-scripts
+npm test
+npm run build
+```
 
-### PayPal
-[![PayPal](https://img.shields.io/badge/PayPal-Donate-blue.svg)](https://paypal.me/shensmart)
+测试使用 Node 内置测试运行器，涵盖字节往返、旧版真实制品样本、密文/参数篡改、路径边界、共享引用、编辑冲突、加解密中途失败、恢复重试及内存编辑保存。
 
-<div style="display: flex; justify-content: center; gap: 20px;">
-  <div style="text-align: center;">
-    <img src="assets/wechatpay.jpg" width="200" height="200" alt="WeChat QR Code">
-    <p>WeChat Pay</p>
-  </div>
-  <div style="text-align: center;">
-    <img src="assets/alipay.jpg" width="200" height="200" alt="Alipay QR Code">
-    <p>Alipay</p>
-  </div>
-</div>
+构建会将当前 `main.js`、`manifest.json`、`styles.css` 同步到 `release/`；构建不会执行 Git 暂存或提交。测试使用模拟的 Obsidian 文件接口，仍需在独立测试库检查实际客户端、系统权限、同步和异常退出行为。
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
----
-
-<div id="chinese"></div>
-# 中文版本
-
-## ⚠️ 重要免责声明
-
-**使用本插件前请仔细阅读以下免责声明**
-
-本插件对您的笔记和附件进行本地加密和解密。虽然我们努力使加密过程尽可能可靠，但仍存在固有风险：
-
-1. **加密前请务必备份文件**
-   - 完整备份您的库，包括所有笔记和附件
-   - 将备份存储在安全位置
-   - 建议使用版本控制或云备份服务
-
-2. **密码安全是您的责任**
-   - 如果您丢失密码，将无法恢复加密内容
-   - 插件作者无法帮助您恢复丢失的密码或加密内容
-   - 请安全存储您的密码，建议使用密码管理器
-
-3. **仅限本地加密**
-   - 所有加密/解密操作都在您的设备本地进行
-   - 插件作者无法访问您的文件或密码
-   - 您全权负责加密文件的安全
-
-4. **免责声明**
-   - 插件作者不对任何数据丢失负责
-   - 插件作者无法帮助恢复丢失或损坏的文件
-   - 使用本插件风险自负
-
-使用本插件即表示您理解这些风险，并接受使用本插件可能带来的任何后果的全部责任。
-
-## 功能特点
-
-- 使用密码保护加密和解密文件
-- 在指定超时时间后自动加密文件
-- 切换到其他文件超时后自动加密
-- 支持加密附件
-- 支持多语言（英文和中文）
-
-## 安装方法
-
-1. 打开 Obsidian 设置
-2. 进入社区插件
-3. 关闭安全模式
-4. 点击浏览并搜索 "Encrypt All"
-5. 点击安装
-6. 启用插件
-
-## 使用方法
-
-1. 在文件浏览器中右键点击文件
-2. 选择"加密文件"或"解密文件"
-3. 输入密码
-4. 文件将被加密/解密
-
-## 设置选项
-
-- **自动加密超时**：自动加密前的超时时间（秒）
-- **语言**：选择你喜欢的语言（英文或中文）
-
-## 支持我们
-
-如果你觉得这个插件对你有帮助，请考虑支持我的工作！你的支持将帮助我继续开发和改进这个插件。
-
-### PayPal
-[![PayPal](https://img.shields.io/badge/PayPal-捐赠-blue.svg)](https://paypal.me/shensmart)
-
-<div style="display: flex; justify-content: center; gap: 20px;">
-  <div style="text-align: center;">
-    <img src="assets/wechatpay.jpg" width="200" height="200" alt="微信二维码">
-    <p>微信支付</p>
-  </div>
-  <div style="text-align: center;">
-    <img src="assets/alipay.jpg" width="200" height="200" alt="支付宝二维码">
-    <p>支付宝</p>
-  </div>
-</div>
-
-## 许可证
-
-本项目采用 MIT 许可证 - 详情请参见 [LICENSE](LICENSE) 文件。
-
+MIT. Author: [shensmart](https://github.com/shensmart).

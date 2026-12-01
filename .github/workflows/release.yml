@@ -25,6 +25,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify encryption and recovery
+        run: npm test
+
       - name: Build
         id: build
         run: |

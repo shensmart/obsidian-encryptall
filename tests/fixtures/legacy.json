@@ -1,0 +1,10 @@
+{
+  "source": "Original local main.js at 7f25ac2; SHA1 fixture uses the CryptoJS 4.1 default",
+  "password": "fixture-password",
+  "text": "<!--ENCRYPT_MAP:{\"note_00000000000000000000000000000000\":{\"originalPath\":\"assets/photo.bin\",\"encryptedPath\":\"assets/note_00000000000000000000000000000000\",\"originalName\":\"photo.bin\",\"parentPath\":\"assets\",\"fileType\":\".bin\"}}-->\nhello legacy ![[assets/note_00000000000000000000000000000000]]\n",
+  "ciphertext": "ENCRYPTED:U2FsdGVkX19ergmh/EHbMjHg0t84Gf4vHqz9W5flRlwNJO7sIKKQ3elWTc9vOh7lkbAvr4kMknh8rjC5e+Cd9hnOayKtBsgs/vD46B7JomBa72f/qxjb3giTuhBkdkFfpA+htwnMpQ18mL1hOiDYPBo/8QMj3FH0PUu48qcRSwurUDgGtl8gnoEDNcNoM2TgIVl3lL4ss6Tvkj+aEjmR+Q/ilt9Rs6Wv8F1FPFYmknEeN3+qaePKU5kwO2E3rDUAljf4YQdMECq9zsA4QtGgl0iAzzY1HE2+5vut/eRK468=",
+  "originalBase64": "AQIAAP8AAA==",
+  "sha256": "2Ywkk6TvhFT+PhiVN5kp898DNoVBCeFhjyq3JAIgzgHoPNdqimVmjQln2bGyW1Uu",
+  "sha1": "/Rc0XBp5hVyeWJMupKzeTV0yzEgnrDx/6RXjfcEuQ6M8SB7hvhNFlbMEuKeJ+T4K",
+  "encryptedName": "note_00000000000000000000000000000000"
+}

@@ -1,104 +1,50 @@
-import { App, Modal } from 'obsidian';
-import { getLanguage } from '../i18n';
-import type EncryptAllPlugin from '../main';
+import { App, Modal, Setting } from 'obsidian';
+import { LegacyHash } from '../utils/encrypt';
 
-export class PasswordModal extends Modal {
-    private password: string | null = null;
-    private onSubmit: (password: string | null) => void;
-    private inputEl: HTMLInputElement;
-    private message: string;
-    private plugin: EncryptAllPlugin;
+export interface PasswordResult { password: string; hash: LegacyHash; }
 
-    constructor(app: App, plugin: EncryptAllPlugin, message: string, onSubmit: (password: string | null) => void) {
-        super(app);
-        this.onSubmit = onSubmit;
-        this.message = message;
-        this.plugin = plugin;
-        // console.log('[EncryptAll] PasswordModal constructed with message:', message);
-    }
+export function askPassword(app: App, title: string, confirmation = false, legacy = false): Promise<PasswordResult | null> {
+    return new Promise(resolve => {
+        let result: PasswordResult | null = null;
+        let hash: LegacyHash = 'SHA256';
+        const modal = new Modal(app);
+        modal.onOpen = () => {
+            modal.contentEl.createEl('h2', { text: title });
+            if (legacy) modal.contentEl.createEl('p', { text: '旧格式没有完整性认证。只读取并另存恢复副本，原密文会保留；恢复出的附件需人工核对。' });
+            const first = modal.contentEl.createEl('input', { type: 'password', placeholder: '密码', attr: { 'aria-label': '密码', autocomplete: confirmation ? 'new-password' : 'current-password' } });
+            const second = confirmation ? modal.contentEl.createEl('input', { type: 'password', placeholder: '再次输入密码', attr: { 'aria-label': '再次输入密码', autocomplete: 'new-password' } }) : null;
+            if (legacy) new Setting(modal.contentEl).setName('旧版附件兼容选项').setDesc('通常使用 SHA-256；仅早期 CryptoJS 4.1 文件需要 SHA-1。').addDropdown(dropdown => dropdown.addOption('SHA256', 'SHA-256').addOption('SHA1', 'SHA-1（早期版本）').onChange(value => { hash = value as LegacyHash; }));
+            const error = modal.contentEl.createEl('p', { attr: { role: 'alert' } });
+            const submit = () => {
+                if (!first.value) { error.setText('请输入密码'); return; }
+                if (confirmation && first.value.length < 12) { error.setText('请使用至少 12 个字符的密码或口令'); return; }
+                if (second && first.value !== second.value) { error.setText('两次密码不一致'); return; }
+                result = { password: first.value, hash };
+                first.value = '';
+                if (second) second.value = '';
+                modal.close();
+            };
+            for (const input of [first, second]) input?.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } });
+            modal.contentEl.createEl('button', { text: '确定', cls: 'mod-cta' }).onclick = submit;
+            modal.contentEl.createEl('button', { text: '取消' }).onclick = () => modal.close();
+            first.focus();
+        };
+        modal.onClose = () => { modal.contentEl.empty(); resolve(result); };
+        modal.open();
+    });
+}
 
-    onOpen() {
-        // console.log('[EncryptAll] PasswordModal opening...');
-        const { contentEl } = this;
-        contentEl.empty();
-
-        const t = getLanguage(this.plugin.settings.language).encrypt;
-
-        // 创建标题
-        const titleEl = contentEl.createEl('h2', { text: t.modal.title, cls: 'modal-title' });
-
-        // 创建表单容器
-        const formContainer = contentEl.createEl('div', { cls: 'password-modal-container' });
-
-        // 创建输入框容器
-        const inputContainer = formContainer.createEl('div', { cls: 'input-container' });
-
-        // 创建输入框
-        this.inputEl = inputContainer.createEl('input', {
-            type: 'password',
-            placeholder: this.message,
-            value: '',
-        });
-
-        // 创建按钮容器
-        const buttonContainer = formContainer.createEl('div', { cls: 'button-container' });
-
-        // 创建按钮
-        const submitButton = buttonContainer.createEl('button', {
-            text: t.modal.submit,
-            cls: 'mod-cta',
-        });
-
-        const cancelButton = buttonContainer.createEl('button', {
-            text: t.modal.cancel,
-        });
-
-        // 添加事件监听器
-        this.inputEl.addEventListener('keydown', (e) => {
-            // console.log('[EncryptAll] Key pressed:', e.key);
-            if (e.key === 'Enter') {
-                // console.log('[EncryptAll] Enter key pressed, submitting...');
-                e.preventDefault();
-                this.password = this.inputEl.value || null;
-                // console.log('[EncryptAll] Password set from Enter key:', this.password ? '***' : 'null');
-                this.close();
-            }
-        });
-
-        submitButton.addEventListener('click', (e) => {
-            // console.log('[EncryptAll] Submit button clicked');
-            e.preventDefault();
-            this.password = this.inputEl.value || null;
-            // console.log('[EncryptAll] Password set from Submit button:', this.password ? '***' : 'null');
-            this.close();
-        });
-
-        cancelButton.addEventListener('click', (e) => {
-            // console.log('[EncryptAll] Cancel button clicked');
-            e.preventDefault();
-            this.password = null;
-            this.close();
-        });
-
-        // 使用 setTimeout 确保在 Modal 完全打开后再设置焦点
-        setTimeout(() => {
-            this.inputEl.focus();
-            this.inputEl.select();
-        }, 100);
-
-        // console.log('[EncryptAll] PasswordModal opened');
-    }
-
-    onClose() {
-        // console.log('[EncryptAll] PasswordModal closing...');
-        const { contentEl } = this;
-        contentEl.empty();
-        if (this.onSubmit) {
-            // console.log('[EncryptAll] Calling onSubmit callback with password:', this.password ? '***' : 'null');
-            this.onSubmit(this.password);
-        } else {
-            // console.log('[EncryptAll] No onSubmit callback provided');
-        }
-        // console.log('[EncryptAll] PasswordModal closed');
-    }
-} 
+export function confirmPlaintext(app: App): Promise<boolean> {
+    return new Promise(resolve => {
+        let accepted = false;
+        const modal = new Modal(app);
+        modal.onOpen = () => {
+            modal.contentEl.createEl('h2', { text: '完全解密并写入明文' });
+            modal.contentEl.createEl('p', { text: '正文和附件将以明文写入库中，可能被同步、备份和索引。系统会保留加密恢复副本，遇到同名不同内容的文件会停止。' });
+            modal.contentEl.createEl('button', { text: '写入明文', cls: 'mod-warning' }).onclick = () => { accepted = true; modal.close(); };
+            modal.contentEl.createEl('button', { text: '取消' }).onclick = () => modal.close();
+        };
+        modal.onClose = () => { modal.contentEl.empty(); resolve(accepted); };
+        modal.open();
+    });
+}

@@ -1,517 +1,470 @@
-import { App, TFile, Vault, TAbstractFile } from 'obsidian';
-import { 
-    encryptBinary, 
-    decryptBinary, 
-    generateRandomFileName,
-    getEncryptedFileName,
-    importFileNameMap,
-    encrypt,
-    decrypt,
-    addAttachmentsMark,
-    removeAttachmentsMark,
-    FileMapping
-} from './encrypt';
-import * as path from 'path';
+import { App, CachedMetadata, FileSystemAdapter, TFile, normalizePath, parseLinktext } from 'obsidian';
 import * as fs from 'fs';
-import * as os from 'os';
+import * as path from 'path';
+import { createHash } from 'crypto';
+import { Buffer } from 'buffer';
+import { decrypt, decryptBinary, encrypt, exactBuffer, fromBase64, LegacyHash, MAX_BYTES, PREFIX, sha256, toBase64, V2_PREFIX } from './encrypt';
 
-/**
- * 获取加密后的文件路径
- * @param originalPath 原始文件路径
- * @param encryptedName 加密后的文件名
- * @returns 加密后的完整路径
- */
-function getAttachmentEncryptedPath(originalPath: string, encryptedName: string): string {
-    const parentPath = path.dirname(originalPath);
-    return path.join(parentPath, encryptedName);
+export interface Attachment { path: string; data: string; sha256: string; }
+export interface DocumentData {
+    format: 'encryptall';
+    version: 2;
+    text: string;
+    attachments: Attachment[];
+    draft?: boolean;
+}
+export interface OpenDocument {
+    document: DocumentData;
+    ciphertext: string;
+    legacy: boolean;
+    warnings: string[];
+}
+interface Recovery { version: 1; notePath: string; createdAt: string; encryptedContent: string; }
+
+export class DraftSavedError extends Error {
+    constructor(message: string, readonly draftText: string) { super(message); }
+}
+
+function decodePath(value: string): string {
+    try { return decodeURIComponent(value); } catch { return value; }
+}
+
+function syncDirectory(directory: string): void {
+    // Windows does not support opening directories for fsync; file data is still synced.
+    if (process.platform === 'win32') return;
+    const fd = fs.openSync(directory, 'r');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+export function safePath(value: string): string {
+    if (typeof value !== 'string' || !value || value.includes('\\') || /[\x00-\x1f:]/.test(value) ||
+        value.startsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) {
+        throw new Error('Invalid vault-relative path');
+    }
+    return normalizePath(value);
+}
+
+// ponytail: keep native Obsidian parsing; link changes in the memory editor require permanent recovery first.
+export function referenceSyntax(text: string): string {
+    const result: string[] = [];
+    const starts = /`+|~{3,}|%%|<!--|-->|<[^>\n]*>|\\+|^---[ \t]*$|^[ \t]+|^>+[ \t]*|!?\[\[[^\]\n]*\]\]|!?\[[^\]\n]*\]\(|^[ \t]*\[[^\]\n]+\]:[^\n]*|!?\[[^\]\n]*\]/gm;
+    let match: RegExpExecArray | null;
+    while ((match = starts.exec(text))) {
+        let end = starts.lastIndex;
+        if (match[0].endsWith('(')) {
+            let depth = 1;
+            while (end < text.length && text[end] !== '\n' && depth) {
+                const char = text[end++];
+                if (char === '\\') end++;
+                else if (char === '(') depth++;
+                else if (char === ')') depth--;
+            }
+            starts.lastIndex = end;
+        }
+        result.push(text.slice(match.index, end));
+    }
+    // Preserve token order: moving a link out of code while moving another into code
+    // must not compare equal. This deliberately rejects some harmless context edits.
+    return result.join('\n');
 }
 
 export class FileManager {
-    private app: App;
-    private tempDir: string;
+    private busy = new Set<string>();
+    private metadata = new Map<string, { cache: CachedMetadata; mtime: number; text?: string }>();
+    readonly recoveryDir: string;
+    readonly pendingDir: string;
 
-    constructor(app: App) {
-        this.app = app;
-        // 在系统临时目录下创建插件的临时目录
-        this.tempDir = path.join(os.tmpdir(), 'obsidian-encryptall-plugin');
-        if (!fs.existsSync(this.tempDir)) {
-            fs.mkdirSync(this.tempDir, { recursive: true });
+    constructor(private app: App, pluginDir: string) {
+        const adapter = app.vault.adapter as FileSystemAdapter;
+        if (typeof adapter.getBasePath !== 'function') throw new Error('EncryptAll requires a desktop filesystem vault');
+        this.recoveryDir = path.join(adapter.getBasePath(), safePath(pluginDir), 'recovery');
+        this.pendingDir = path.join(adapter.getBasePath(), safePath(pluginDir), 'pending');
+        this.captureInitialMetadata();
+    }
+
+    captureInitialMetadata(): void {
+        for (const file of this.app.vault.getMarkdownFiles()) {
+            const cache = this.app.metadataCache.getFileCache(file);
+            if (cache && !this.metadata.has(file.path)) this.metadata.set(file.path, { cache, mtime: file.stat.mtime });
         }
     }
 
-    /**
-     * 生成临时文件路径
-     * @param originalPath 原始文件路径
-     * @returns 临时文件路径
-     */
-    private getTempPath(originalPath: string): string {
-        const tempDir = os.tmpdir();
-        const fileName = path.basename(originalPath);
-        return path.join(tempDir, `encryptall-${fileName}`);
+    captureMetadata(file: TFile, text: string, cache: CachedMetadata): void {
+        this.metadata.set(file.path, { cache, mtime: file.stat.mtime, text });
     }
 
-    /**
-     * 清理临时文件
-     * @param tempPath 临时文件路径
-     */
-    private async cleanupTempFile(tempPath: string): Promise<void> {
+    async exclusive<T>(file: TFile, work: () => Promise<T>): Promise<T> {
+        const key = file.path;
+        if (this.busy.has(key)) throw new Error('此文件正在处理，请稍后重试');
+        this.busy.add(key);
+        try { return await work(); } finally { this.busy.delete(key); }
+    }
+
+    private attachmentPath(value: string, notePath: string): string {
+        const result = safePath(value);
+        if (result === notePath || /\.(?:md|canvas|base)$/i.test(result) || result.split('/').some(p => p.startsWith('.'))) {
+            throw new Error('不支持把笔记、隐藏文件或配置目录当作附件: ' + result);
+        }
+        return result;
+    }
+
+    private references(file: TFile, text: string) {
+        const indexed = this.metadata.get(file.path);
+        if (!indexed || (indexed.text !== undefined ? indexed.text !== text : indexed.mtime !== file.stat.mtime)) {
+            throw new Error('笔记索引尚未就绪，请等待 Obsidian 索引完成后重试: ' + file.path);
+        }
+        const cache = indexed.cache;
+        const references = [...(cache.links || []), ...(cache.embeds || [])];
+        for (const ref of references) {
+            if (text.slice(ref.position.start.offset, ref.position.end.offset) !== ref.original) {
+                throw new Error('笔记索引尚未更新，请稍后重试: ' + file.path);
+            }
+        }
+        return [
+            ...references.map(ref => ({ target: ref.link, embed: ref.original.startsWith('!') })),
+            ...(cache.frontmatterLinks || []).map(ref => ({ target: ref.link, embed: false }))
+        ];
+    }
+
+    private resolve(target: string, sourcePath: string): TFile | null {
+        const raw = target.split('|')[0];
+        if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(raw)) return null;
+        const link = decodePath(parseLinktext(raw).path);
+        if (!link) return null;
+        return this.app.metadataCache.getFirstLinkpathDest(link, sourcePath);
+    }
+
+    private async assertUnshared(paths: Set<string>, note: TFile): Promise<void> {
+        if (!paths.size) return;
+        for (const canvas of this.app.vault.getFiles().filter(file => file.extension === 'canvas')) {
+            const value = JSON.parse(await this.app.vault.read(canvas));
+            if (!Array.isArray(value.nodes)) throw new Error('无法检查 Canvas 文件的共享引用: ' + canvas.path);
+            for (const node of value.nodes) {
+                if (node.type === 'file' && typeof node.file === 'string') {
+                    const target = this.resolve(node.file, canvas.path);
+                    if (target && paths.has(target.path)) throw new Error('附件还被 Canvas 引用，未继续移除: ' + canvas.path);
+                }
+            }
+        }
+        for (const other of this.app.vault.getMarkdownFiles()) {
+            if (other.path === note.path) continue;
+            const content = await this.app.vault.read(other);
+            if (content.startsWith(PREFIX)) continue;
+            for (const ref of this.references(other, content)) {
+                const target = this.resolve(ref.target, other.path);
+                if (target && paths.has(target.path)) {
+                    throw new Error(`附件还被 ${other.path} 引用，已停止加密以保护共享文件: ${target.path}`);
+                }
+            }
+        }
+    }
+
+    private async collect(file: TFile, text: string): Promise<Attachment[]> {
+        const files = new Map<string, TFile>();
+        for (const ref of this.references(file, text)) {
+            const attachment = this.resolve(ref.target, file.path);
+            if (!attachment) {
+                if (!/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(ref.target) &&
+                    (ref.embed || /\.[a-z0-9]+(?:[|#]|$)/i.test(ref.target))) {
+                    throw new Error('找不到本地附件，未执行加密: ' + ref.target);
+                }
+                continue;
+            }
+            if (attachment.extension === 'md') {
+                if (ref.embed) throw new Error('不支持加密嵌入的笔记，请先移除嵌入: ' + attachment.path);
+                continue;
+            }
+            this.attachmentPath(attachment.path, file.path);
+            files.set(attachment.path, attachment);
+        }
+        await this.assertUnshared(new Set(files.keys()), file);
+        const result: Attachment[] = [];
+        let size = 0;
+        for (const attachment of files.values()) {
+            const data = await this.app.vault.readBinary(attachment);
+            size += data.byteLength;
+            if (size > 64 * 1024 * 1024) throw new Error('单篇笔记的附件总量不能超过 64 MiB');
+            result.push({ path: attachment.path, data: toBase64(new Uint8Array(data)), sha256: await sha256(data) });
+        }
+        return result;
+    }
+
+    private async validate(document: DocumentData, notePath: string): Promise<DocumentData> {
+        if (!document || document.format !== 'encryptall' || document.version !== 2 ||
+            typeof document.text !== 'string' || !Array.isArray(document.attachments)) throw new Error('Invalid encrypted document');
+        const seen = new Set<string>();
+        let size = 0;
+        for (const attachment of document.attachments) {
+            const p = this.attachmentPath(attachment.path, notePath);
+            if (seen.has(p)) throw new Error('Duplicate attachment path');
+            seen.add(p);
+            const bytes = fromBase64(attachment.data);
+            size += bytes.length;
+            if (size > 64 * 1024 * 1024 || await sha256(exactBuffer(bytes)) !== attachment.sha256) {
+                throw new Error('Attachment integrity check failed');
+            }
+        }
+        return document;
+    }
+
+    // Immutable encrypted recovery copies are synced before any destructive Vault operation.
+    saveRecovery(notePath: string, encryptedContent: string): string {
+        safePath(notePath);
+        if (!encryptedContent.startsWith(V2_PREFIX)) throw new Error('Recovery copy must be authenticated ciphertext');
+        fs.mkdirSync(this.recoveryDir, { recursive: true, mode: 0o700 });
+        const name = Date.now() + '-' + toBase64(crypto.getRandomValues(new Uint8Array(12))).replace(/[+/=]/g, '_') + '.json';
+        const target = path.join(this.recoveryDir, name);
+        const record: Recovery = { version: 1, notePath, createdAt: new Date().toISOString(), encryptedContent };
+        const data = JSON.stringify(record);
+        const fd = fs.openSync(target, 'wx', 0o600);
+        try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        if (fs.readFileSync(target, 'utf8') !== data) throw new Error('Recovery copy verification failed');
+        syncDirectory(this.recoveryDir);
+        return name;
+    }
+
+    listRecovery(): string[] {
+        return fs.existsSync(this.recoveryDir) ? fs.readdirSync(this.recoveryDir).filter(p => /^\d+-[A-Za-z0-9_]+\.json$/.test(p)).sort().reverse() : [];
+    }
+
+    recoveryLabel(name: string): string {
         try {
-            const tempFile = this.app.vault.getAbstractFileByPath(tempPath);
-            if (tempFile instanceof TFile) {
-                await this.app.fileManager.trashFile(tempFile);
-            }
-        } catch (error) {
-            console.error(`[EncryptAll] Failed to cleanup temp file: ${tempPath}`, error);
+            if (!this.listRecovery().includes(name)) return name;
+            const value: Recovery = JSON.parse(fs.readFileSync(path.join(this.recoveryDir, name), 'utf8'));
+            return value.notePath + ' · ' + value.createdAt;
+        } catch { return name + '（损坏的恢复副本）'; }
+    }
+
+    async restoreRecovery(name: string): Promise<TFile> {
+        if (!this.listRecovery().includes(name)) throw new Error('Invalid recovery selection');
+        const value: Recovery = JSON.parse(fs.readFileSync(path.join(this.recoveryDir, name), 'utf8'));
+        if (value.version !== 1 || typeof value.encryptedContent !== 'string' || !value.encryptedContent.startsWith(V2_PREFIX)) throw new Error('Invalid recovery copy');
+        const originalPath = safePath(value.notePath);
+        const restored = originalPath.replace(/\.md$/i, '') + '.recovered-' + name.replace('.json', '') + '.md';
+        await this.ensureFolders(restored);
+        return this.app.vault.create(restored, value.encryptedContent);
+    }
+
+    private async replace(file: TFile, expected: string, next: string): Promise<void> {
+        await this.app.vault.process(file, current => {
+            if (current !== expected) throw new Error('笔记已被其他编辑或同步修改，已中止；恢复副本已保留');
+            return next;
+        });
+        if (await this.app.vault.read(file) !== next) throw new Error('写入后校验失败，请通过加密恢复副本恢复');
+    }
+
+    async encryptFile(file: TFile, password: string): Promise<number> {
+        return this.exclusive(file, async () => {
+            if (file.extension !== 'md') throw new Error('Only Markdown notes are supported');
+            const original = await this.app.vault.read(file);
+            if (original.startsWith(PREFIX)) throw new Error('文件已经加密，未重复加密');
+            const attachments = await this.collect(file, original);
+            const document: DocumentData = { format: 'encryptall', version: 2, text: original, attachments };
+            const ciphertext = await encrypt(JSON.stringify(document), password);
+            await this.validate(JSON.parse(await decrypt(ciphertext, password)), file.path);
+            this.saveRecovery(file.path, ciphertext);
+            // Recheck all inputs before committing. A failure leaves originals in place.
+            for (const attachment of attachments) await this.assertAttachmentUnchanged(attachment);
+            await this.assertUnshared(new Set(attachments.map(a => a.path)), file);
+            await this.replace(file, original, ciphertext);
+            await this.cleanup(file, document, ciphertext);
+            return attachments.length;
+        });
+    }
+
+    private async cleanup(file: TFile, document: DocumentData, ciphertext: string): Promise<void> {
+        const remaining = document.attachments.filter(a => this.app.vault.getAbstractFileByPath(a.path));
+        for (const attachment of remaining) await this.assertAttachmentUnchanged(attachment);
+        for (const attachment of remaining) {
+            if (await this.app.vault.read(file) !== ciphertext) throw new Error('笔记已修改，未继续清理明文附件');
+            await this.assertUnshared(new Set([attachment.path]), file);
+            await this.assertAttachmentUnchanged(attachment);
+            await this.stageAndRemove(attachment, file.path);
         }
     }
 
-    /**
-     * 清理所有临时文件
-     */
-    private async cleanupAllTempFiles(): Promise<void> {
+    private async stageAndRemove(attachment: Attachment, notePath: string): Promise<void> {
+        fs.mkdirSync(this.pendingDir, { recursive: true, mode: 0o700 });
+        const id = Date.now() + '-' + Buffer.from(crypto.getRandomValues(new Uint8Array(12))).toString('hex');
+        const staged = path.join(this.pendingDir, id + '.bin');
+        const record = path.join(this.pendingDir, id + '.json');
+        const fd = fs.openSync(record, 'wx', 0o600);
         try {
-            const files = fs.readdirSync(this.tempDir);
-            for (const file of files) {
-                const filePath = path.join(this.tempDir, file);
-                await this.cleanupTempFile(filePath);
-            }
-        } catch (error) {
-            console.error('[EncryptAll] Error cleaning up temp files:', error);
+            fs.writeFileSync(fd, JSON.stringify({ originalPath: attachment.path, notePath }));
+            fs.fsyncSync(fd);
+        } finally { fs.closeSync(fd); }
+        const adapter = this.app.vault.adapter as FileSystemAdapter;
+        const relative = normalizePath(path.relative(adapter.getBasePath(), staged));
+        const original = this.app.vault.getAbstractFileByPath(attachment.path);
+        if (!(original instanceof TFile)) throw new Error('附件已移动，未继续移除');
+        // Rename isolates the actual current file; later writes to the original path are preserved.
+        await this.app.vault.rename(original, relative);
+        syncDirectory(this.pendingDir);
+        fs.chmodSync(staged, 0o600);
+        const before = fs.statSync(staged);
+        if (before.size > MAX_BYTES) throw new Error('隔离附件过大，原件已保留，请通过隔离恢复命令处理');
+        const data = fs.readFileSync(staged);
+        const after = fs.statSync(staged);
+        if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs ||
+            createHash('sha256').update(data).digest('hex') !== attachment.sha256) {
+            throw new Error('检测到附件并发修改，实际内容已保留在隔离区；请执行“恢复中断时隔离的明文附件”');
+        }
+        // No await between the isolated-file check and unlink. Never unlink the original path.
+        fs.unlinkSync(staged);
+        fs.unlinkSync(record);
+        if (await this.app.vault.adapter.exists(attachment.path)) {
+            throw new Error('原附件路径出现了新文件，已保留新文件；请检查后再清理');
         }
     }
 
-    /**
-     * 生成加密文件名，保持原文件名不变
-     * @param file 原始文件对象
-     * @returns 原始文件名
-     */
-    generateEncryptedName(file: TFile): string {
-        return file.name;
+    listPending(): string[] {
+        if (!fs.existsSync(this.pendingDir)) return [];
+        return fs.readdirSync(this.pendingDir).filter(name => /^\d+-[a-f0-9]+\.json$/.test(name) && fs.existsSync(path.join(this.pendingDir, name.replace('.json', '.bin'))));
     }
 
-    /**
-     * 生成随机文件名
-     * @param originalName 原始文件名
-     * @returns 随机文件名
-     */
-    generateRandomName(originalName: string): string {
-        const ext = originalName.split('.').pop() || '';
-        const randomStr = Math.random().toString(36).substring(2, 15);
-        return `${randomStr}.${ext}`;
+    async recoverPending(name: string): Promise<string> {
+        if (!this.listPending().includes(name)) throw new Error('Invalid pending recovery');
+        const record = JSON.parse(fs.readFileSync(path.join(this.pendingDir, name), 'utf8'));
+        const originalPath = safePath(record.originalPath);
+        const staged = path.join(this.pendingDir, name.replace('.json', '.bin'));
+        const bytes = fs.readFileSync(staged);
+        const extension = path.posix.extname(originalPath);
+        const destination = originalPath.slice(0, originalPath.length - extension.length) + '.recovered-' + name.replace('.json', '') + extension;
+        await this.ensureFolders(destination);
+        const restored = await this.app.vault.createBinary(destination, exactBuffer(bytes));
+        const expected = createHash('sha256').update(bytes).digest('hex');
+        if (await sha256(await this.app.vault.readBinary(restored)) !== expected) throw new Error('恢复文件校验失败，隔离区原件已保留');
+        if (createHash('sha256').update(fs.readFileSync(staged)).digest('hex') !== expected) throw new Error('隔离区内容发生变化，已保留两个版本');
+        fs.unlinkSync(staged);
+        fs.unlinkSync(path.join(this.pendingDir, name));
+        return destination;
     }
 
-    /**
-     * 从加密文件名中获取原始文件名
-     * @param encryptedPath 加密文件路径
-     * @returns 原始文件名
-     */
-    getOriginalName(encryptedPath: string): string {
-        // 从文件内容中获取原始文件名
-        return encryptedPath;
+    async cleanupPlaintext(file: TFile, opened: OpenDocument): Promise<void> {
+        await this.exclusive(file, async () => {
+            if (opened.legacy || await this.app.vault.read(file) !== opened.ciphertext) throw new Error('仅支持当前已验证的新格式文件');
+            await this.validate(opened.document, file.path);
+            this.saveRecovery(file.path, opened.ciphertext);
+            await this.cleanup(file, opened.document, opened.ciphertext);
+        });
     }
 
-    /**
-     * 检查文件是否已加密
-     * @param file 文件对象
-     * @returns 是否已加密
-     */
-    async isEncrypted(file: TFile): Promise<boolean> {
-        try {
-            // console.log(`[EncryptAll] Checking if file is encrypted: ${file.path}`);
-            const content = await this.app.vault.read(file);
-            const isEncrypted = content.startsWith('ENCRYPTED:');
-            // console.log(`[EncryptAll] File ${file.path} is ${isEncrypted ? 'encrypted' : 'not encrypted'}`);
-            // console.log(`[EncryptAll] Content starts with: ${content.substring(0, 20)}`);
-            return isEncrypted;
-        } catch (error) {
-            console.error(`[EncryptAll] Error checking encryption status: ${file.path}`, error);
-            return false;
+    private async assertAttachmentUnchanged(attachment: Attachment): Promise<void> {
+        const existing = this.app.vault.getAbstractFileByPath(attachment.path);
+        if (!(existing instanceof TFile) || await sha256(await this.app.vault.readBinary(existing)) !== attachment.sha256) {
+            throw new Error('附件已修改或移动，已停止删除；加密恢复副本已保留: ' + attachment.path);
         }
     }
 
-    /**
-     * 查找 Markdown 内容中的附件链接（支持 [[...]] 和 ![](...) 格式）
-     * @param content Markdown 内容
-     * @param parentPath 附件所在的父目录路径
-     * @param mapObj 文件映射表
-     * @returns 附件文件对象数组
-     */
-    async findAttachmentsInContent(content: string, parentPath: string, mapObj: Record<string, FileMapping>): Promise<TFile[]> {
-        const attachments: TFile[] = [];
-        
-        // 匹配 ![[附件名]] 格式
-        const wikiLinkRegex = /!\[\[(.*?)\]\]/g;
-        // 匹配 ![描述](路径) 格式
-        const markdownLinkRegex = /!\[.*?\]\((.*?)\)/g;
-        
-        // console.log('[EncryptAll] Finding attachments in content');
-        // console.log('[EncryptAll] Parent path:', parentPath);
-        // console.log('[EncryptAll] Content:', content);
-
-        // 处理 ![[附件名]] 格式
-        let match;
-        while ((match = wikiLinkRegex.exec(content)) !== null) {
-            const attachmentName = match[1];
-            // console.log('[EncryptAll] Found wiki link attachment:', attachmentName);
-            await this.processAttachment(attachmentName, parentPath, attachments, mapObj);
+    async open(file: TFile, password: string, hash: LegacyHash = 'SHA256'): Promise<OpenDocument> {
+        const ciphertext = await this.app.vault.read(file);
+        const text = await decrypt(ciphertext, password);
+        if (ciphertext.startsWith(V2_PREFIX)) {
+            const document = await this.validate(JSON.parse(text), file.path);
+            const remaining = document.attachments.filter(a => this.app.vault.getAbstractFileByPath(a.path));
+            const warnings = remaining.length ? ['磁盘上仍有同路径文件，可能是中断后留下的明文附件。请使用“检查并清理已封装的明文附件”；不同内容和共享文件不会被删除。'] : [];
+            if (document.draft) warnings.push('这是引用或上下文发生变化的恢复草稿，附件列表可能不完整。请先完全解密，确认附件链接后重新加密，不能视为完整附件备份。');
+            return { document, ciphertext, legacy: false, warnings };
         }
-
-        // 处理 ![描述](路径) 格式
-        while ((match = markdownLinkRegex.exec(content)) !== null) {
-            const attachmentPath = match[1];
-            // console.log('[EncryptAll] Found markdown link attachment:', attachmentPath);
-            await this.processAttachment(attachmentPath, parentPath, attachments, mapObj);
-        }
-
-        // console.log('[EncryptAll] Total attachments found:', attachments.length);
-        return attachments;
-    }
-
-    /**
-     * 处理单个附件
-     * @param attachmentPath 附件路径
-     * @param parentPath 父目录路径
-     * @param attachments 附件数组
-     * @param mapObj 文件映射表
-     */
-    private async processAttachment(attachmentPath: string, parentPath: string, attachments: TFile[], mapObj: Record<string, FileMapping>): Promise<void> {
-        // 检查是否是加密的附件（主文档文件名_随机字符串格式）
-        const isEncryptedAttachment = /^.*_[a-f0-9]{32}$/.test(attachmentPath);
-        // console.log('[EncryptAll] Is encrypted attachment:', isEncryptedAttachment);
-
-        if (isEncryptedAttachment) {
-            // 对于加密的附件，从映射表中查找对应的映射
-            let foundMapping = null;
-            for (const [_, mapping] of Object.entries(mapObj)) {
-                if (mapping.encryptedPath.endsWith(attachmentPath)) {
-                    foundMapping = mapping;
-                    break;
-                }
-            }
-
-            if (foundMapping) {
-                // console.log('[EncryptAll] Found mapping for encrypted attachment:', foundMapping);
-                const file = this.app.vault.getAbstractFileByPath(foundMapping.encryptedPath);
-                if (file instanceof TFile) {
-                    // console.log('[EncryptAll] Found encrypted attachment at path:', foundMapping.encryptedPath);
-                    attachments.push(file);
-                    return;
-                } else {
-                    // console.log('[EncryptAll] Encrypted attachment not found at path:', foundMapping.encryptedPath);
-                }
-            }
-        } else {
-            // 对于未加密的附件，先检查是否在映射表中
-            let foundMapping = null;
-            for (const [_, mapping] of Object.entries(mapObj)) {
-                if (mapping.originalPath === attachmentPath) {
-                    foundMapping = mapping;
-                    break;
-                }
-            }
-
-            if (foundMapping) {
-                // console.log('[EncryptAll] Found mapping for original attachment:', foundMapping);
-                const file = this.app.vault.getAbstractFileByPath(foundMapping.encryptedPath);
-                if (file instanceof TFile) {
-                    // console.log('[EncryptAll] Found encrypted attachment at path:', foundMapping.encryptedPath);
-                    attachments.push(file);
-                    return;
-                }
-            }
-
-            // 如果不在映射表中，使用 metadataCache 查找
+        const warnings = ['旧格式没有认证校验，只允许另存恢复副本；原密文和附件不会被覆盖。'];
+        const match = text.match(/^<!--ENCRYPT_MAP:([^\n]*?)-->\r?\n?/);
+        const mappings = match ? JSON.parse(match[1]) : {};
+        let originalText = match ? text.slice(match[0].length) : text;
+        const attachments: Attachment[] = [];
+        for (const [name, raw] of Object.entries(mappings)) {
+            const mapping = raw as { originalPath: string; encryptedPath: string; originalName: string };
+            const originalPath = this.attachmentPath(mapping.originalPath, file.path);
+            const encryptedPath = safePath(mapping.encryptedPath);
+            if (!name || name.includes('/') || !/^[^\x00-\x1f]+$/.test(name)) throw new Error('Invalid legacy mapping');
+            // The old format replaced only the basename; restore it without changing aliases/size suffixes.
+            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            originalText = originalText.replace(new RegExp(escaped + '(?=[|#\\]\\)\\s])', 'g'), () => path.posix.basename(originalPath));
             try {
-                const attachmentFile = this.app.metadataCache.getFirstLinkpathDest(attachmentPath, parentPath);
-                if (attachmentFile instanceof TFile) {
-                    // console.log('[EncryptAll] Found attachment using metadataCache:', attachmentFile.path);
-                    attachments.push(attachmentFile);
-                    return;
-                }
+                const existing = this.app.vault.getAbstractFileByPath(encryptedPath);
+                if (!(existing instanceof TFile)) throw new Error('附件密文不存在');
+                const data = await decryptBinary(await this.app.vault.readBinary(existing), password, hash);
+                attachments.push({ path: originalPath, data: toBase64(new Uint8Array(data)), sha256: await sha256(data) });
             } catch (error) {
-                // console.log('[EncryptAll] Error using metadataCache:', error);
-            }
-
-            // 如果 metadataCache 查找失败，尝试直接使用附件路径
-            const file = this.app.vault.getAbstractFileByPath(attachmentPath);
-            if (file instanceof TFile) {
-                // console.log('[EncryptAll] Found attachment at path:', attachmentPath);
-                attachments.push(file);
-            } else {
-                // console.log('[EncryptAll] Attachment not found:', attachmentPath);
+                warnings.push(originalPath + ': ' + (error instanceof Error ? error.message : String(error)));
             }
         }
+        return { document: { format: 'encryptall', version: 2, text: originalText, attachments }, ciphertext, legacy: true, warnings };
     }
 
-    /**
-     * 更新 Markdown 内容中的附件链接
-     * @param content Markdown 内容
-     * @param oldName 旧文件名
-     * @param newName 新文件名
-     * @returns 更新后的内容
-     */
-    // 转义正则表达式中的特殊字符
-    private escapeRegExp(string: string): string {
-        return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
-
-    public updateAttachmentLinks(content: string, oldName: string, newName: string): string {
-        // 转义文件名中的特殊字符
-        const escapedOldName = this.escapeRegExp(oldName);
-        
-        // 处理 ![[路径/文件名]] 格式 - 保留路径，只替换文件名部分
-        const wikiLinkRegex = new RegExp(`!\\[\\[(.*?\\/${escapedOldName}|${escapedOldName})\\]\\]`, 'g');
-        content = content.replace(wikiLinkRegex, (match, path) => {
-            // 如果路径包含目录，只替换文件名部分
-            if (path.includes('/')) {
-                const pathParts = path.split('/');
-                pathParts[pathParts.length - 1] = newName;
-                return `![[${pathParts.join('/')}]]`;
+    async save(file: TFile, opened: OpenDocument, text: string, password: string): Promise<string> {
+        return this.exclusive(file, async () => {
+            if (opened.legacy) throw new Error('旧格式仅允许另存恢复副本');
+            const referencesChanged = referenceSyntax(text) !== referenceSyntax(opened.document.text);
+            const next = { ...opened.document, text, ...(referencesChanged ? { draft: true } : {}) };
+            const ciphertext = await encrypt(JSON.stringify(next), password);
+            await this.validate(JSON.parse(await decrypt(ciphertext, password)), file.path);
+            this.saveRecovery(file.path, ciphertext);
+            try {
+                if (referencesChanged) {
+                    throw new Error('更改链接请先完全解密');
+                }
+                await this.replace(file, opened.ciphertext, ciphertext);
+            } catch (error) {
+                throw new DraftSavedError((error instanceof Error ? error.message : String(error)) + '；最新草稿已另存加密恢复副本', text);
             }
-            return `![[${newName}]]`;
+            return ciphertext;
         });
-        
-        // 处理 ![描述](路径/文件名) 格式 - 保留路径，只替换文件名部分
-        const markdownLinkRegex = new RegExp(`!\\[.*?\\]\\((.*?\\/${escapedOldName}|${escapedOldName})\\)`, 'g');
-        content = content.replace(markdownLinkRegex, (match, path) => {
-            // 保持原有的描述文本
-            const description = match.match(/!\[(.*?)\]/)?.[1] || '';
-            
-            // 如果路径包含目录，只替换文件名部分
-            if (path.includes('/')) {
-                const pathParts = path.split('/');
-                pathParts[pathParts.length - 1] = newName;
-                return `![${description}](${pathParts.join('/')})`;
+    }
+
+    private async ensureFolders(filePath: string): Promise<void> {
+        const parts = safePath(filePath).split('/');
+        parts.pop();
+        let parent = '';
+        for (const part of parts) {
+            parent = parent ? parent + '/' + part : part;
+            if (!await this.app.vault.adapter.exists(parent)) await this.app.vault.createFolder(parent);
+        }
+    }
+
+    async permanentlyDecrypt(file: TFile, opened: OpenDocument): Promise<string> {
+        return this.exclusive(file, async () => {
+            if (await this.app.vault.read(file) !== opened.ciphertext) throw new Error('笔记已修改，请重新解锁');
+            if (opened.legacy) {
+                // Preserve all unverified legacy ciphertext; recover into a separate directory.
+                const root = 'EncryptAll-recovered-' + Date.now() + '-' + crypto.getRandomValues(new Uint32Array(1))[0].toString(16);
+                for (const attachment of opened.document.attachments) {
+                    const destination = root + '/' + safePath(attachment.path);
+                    await this.ensureFolders(destination);
+                    await this.app.vault.createBinary(destination, exactBuffer(fromBase64(attachment.data)));
+                }
+                const destination = root + '/' + safePath(file.path);
+                await this.ensureFolders(destination);
+                const restoredText = opened.document.text.replace(/(!?\[\[)([^\]\n]+)(\]\])|(!?\[[^\]\n]*\]\()([^\n]*?)(\))/g,
+                    (whole, wikiStart, wikiTarget, wikiEnd, mdStart, mdTarget, mdEnd) => {
+                        const raw = (wikiTarget || mdTarget) as string;
+                        const target = decodePath(raw.split(/[|#]/)[0]);
+                        const attachment = opened.document.attachments.find(a => a.path === target || a.path.endsWith('/' + target));
+                        if (!attachment) return whole;
+                        const suffix = raw.slice(raw.split(/[|#]/)[0].length);
+                        return wikiStart ? wikiStart + root + '/' + attachment.path + suffix + wikiEnd : mdStart + '/' + root + '/' + encodeURI(attachment.path) + suffix + mdEnd;
+                    });
+                await this.app.vault.create(destination, restoredText);
+                return destination;
             }
-            return `![${description}](${newName})`;
+            await this.validate(opened.document, file.path);
+            // Detect every conflict before creating anything; never remove existing files.
+            for (const attachment of opened.document.attachments) {
+                const existing = this.app.vault.getAbstractFileByPath(attachment.path);
+                if (existing && (!(existing instanceof TFile) || await sha256(await this.app.vault.readBinary(existing)) !== attachment.sha256)) {
+                    throw new Error('恢复路径已存在不同内容，未覆盖: ' + attachment.path);
+                }
+            }
+            this.saveRecovery(file.path, opened.ciphertext);
+            for (const attachment of opened.document.attachments) {
+                if (!this.app.vault.getAbstractFileByPath(attachment.path)) {
+                    await this.ensureFolders(attachment.path);
+                    await this.app.vault.createBinary(attachment.path, exactBuffer(fromBase64(attachment.data)));
+                }
+                await this.assertAttachmentUnchanged(attachment);
+            }
+            // Ciphertext, including every attachment, survives any partial restore or failed commit.
+            await this.replace(file, opened.ciphertext, opened.document.text);
+            return file.path;
         });
-        
-        return content;
-    }
-
-    /**
-     * 加密文件及其附件
-     * @param file 要加密的文件
-     * @param password 密码
-     * @param onProgress 进度条回调函数
-     * @returns 加密后的内容
-     */
-    async encryptFileWithAttachments(file: TFile, password: string, onProgress?: (progress: number, text: string) => void): Promise<{ content: string, attachmentCount: number }> {
-        const tempFiles = new Map<string, { tempPath: string, encryptedPath: string, originalPath: string, originalName: string }>();
-        const encryptedAttachments: string[] = [];
-        const mapObj: Record<string, FileMapping> = {};
-        const attachmentMap = new Map<string, string>();
-        try {
-            let content = await this.app.vault.read(file);
-            const attachmentsToEncrypt = await this.findAttachmentsInContent(content, file.parent?.path || '', mapObj);
-            const totalAttachments = attachmentsToEncrypt.length;
-            let processedAttachments = 0;
-
-            for (const attachment of attachmentsToEncrypt) {
-                try {
-                    if (attachmentMap.has(attachment.path)) {
-                        const encryptedName = attachmentMap.get(attachment.path);
-                        if (encryptedName) {
-                            content = this.updateAttachmentLinks(content, attachment.name, encryptedName);
-                        }
-                        continue;
-                    }
-                    const encryptedName = generateRandomFileName(file.basename);
-                    const encryptedAttachmentPath = getAttachmentEncryptedPath(attachment.path, encryptedName);
-                    const tempPath = path.join(os.tmpdir(), encryptedName);
-                    const attachmentData = await this.app.vault.readBinary(attachment);
-                    const encryptedData = await encryptBinary(attachmentData, password);
-                    fs.writeFileSync(tempPath, Buffer.from(encryptedData));
-                    mapObj[encryptedName] = {
-                        originalPath: attachment.path,
-                        encryptedName,
-                        encryptedPath: encryptedAttachmentPath,
-                        originalName: attachment.name,
-                        parentPath: file.parent?.path || '',
-                        fileType: path.extname(attachment.name)
-                    };
-                    attachmentMap.set(attachment.path, encryptedName);
-                    content = this.updateAttachmentLinks(content, attachment.name, encryptedName);
-                    tempFiles.set(attachment.path, { tempPath, encryptedPath: encryptedAttachmentPath, originalPath: attachment.path, originalName: attachment.name });
-                    encryptedAttachments.push(`![[${encryptedAttachmentPath}]]`);
-                    processedAttachments++;
-                    if (onProgress) {
-                        onProgress((processedAttachments / totalAttachments) * 100, `正在加密附件 ${processedAttachments}/${totalAttachments}`);
-                    }
-                } catch (error) {
-                    console.error(`[EncryptAll] Failed to encrypt attachment: ${attachment.path}`, error);
-                    throw new Error(`Failed to encrypt attachment ${attachment.path}: ${error.message}`);
-                }
-            }
-            const mapStr = `<!--ENCRYPT_MAP:${JSON.stringify(mapObj)}-->
-`;
-            content = mapStr + content;
-            const encrypted = await encrypt(content, password);
-            const finalContent = addAttachmentsMark(encrypted, encryptedAttachments);
-            for (const { tempPath, encryptedPath, originalPath } of tempFiles.values()) {
-                const originalFile = this.app.vault.getAbstractFileByPath(originalPath);
-                if (originalFile instanceof TFile) {
-                    await this.app.fileManager.trashFile(originalFile);
-                }
-                const encryptedBuffer = fs.readFileSync(tempPath);
-                await this.app.vault.createBinary(encryptedPath, encryptedBuffer.buffer);
-                fs.unlinkSync(tempPath);
-            }
-            await this.cleanupAllTempFiles();
-            return { content: finalContent, attachmentCount: encryptedAttachments.length };
-        } catch (error) {
-            for (const { tempPath } of tempFiles.values()) {
-                if (fs.existsSync(tempPath)) {
-                    fs.unlinkSync(tempPath);
-                }
-            }
-            throw error;
-        }
-    }
-
-    /**
-     * 解密文件及其附件
-     * @param file 要解密的文件
-     * @param password 密码
-     * @param onProgress 进度条回调函数
-     * @returns 解密后的内容
-     */
-    async decryptFileWithAttachments(file: TFile, password: string, onProgress?: (progress: number, text: string) => void): Promise<{
-        decryptedContent: string;
-        tempFiles: Map<string, { tempPath: string, originalPath: string, encryptedPath: string }>;
-        mapObj: Record<string, FileMapping>;
-    }> {
-        const tempFiles = new Map<string, { tempPath: string, originalPath: string, encryptedPath: string }>();
-        let mapObj: Record<string, FileMapping> = {};
-        let decryptedContentStr = '';
-        try {
-            const content = await this.app.vault.read(file);
-            if (!content.startsWith('ENCRYPTED:')) {
-                throw new Error('File is not encrypted');
-            }
-            const { content: encryptedContent, attachments } = removeAttachmentsMark(content);
-            decryptedContentStr = await decrypt(encryptedContent, password);
-            const mapMatch = decryptedContentStr.match(/^<!--ENCRYPT_MAP:(.*?)-->/);
-            if (mapMatch) {
-                try {
-                    mapObj = importFileNameMap(JSON.parse(mapMatch[1]));
-                    decryptedContentStr = decryptedContentStr.replace(/^<!--ENCRYPT_MAP:(.*?)-->\n?/, '');
-                } catch (e) {
-                    console.error('[EncryptAll] Failed to parse ENCRYPT_MAP:', e);
-                }
-            } else {
-                mapObj = {};
-            }
-            const attachmentsToDecrypt = await this.findAttachmentsInContent(decryptedContentStr, file.parent?.path || '', mapObj);
-            const totalAttachments = attachmentsToDecrypt.length;
-            let processedAttachments = 0;
-
-            for (const attachment of attachmentsToDecrypt) {
-                try {
-                    const mapping = mapObj[attachment.name];
-                    if (!mapping) {
-                        console.error(`[EncryptAll] No mapping found for attachment: ${attachment.name}`);
-                        continue;
-                    }
-                    const originalPath = mapping.originalPath;
-                    const encryptedPath = mapping.encryptedPath;
-                    const tempPath = path.join(this.tempDir, generateRandomFileName());
-                    tempFiles.set(attachment.name, { tempPath, originalPath, encryptedPath });
-                    const encryptedContent = await this.app.vault.readBinary(attachment);
-                    const decryptedAttachmentContent = await decryptBinary(encryptedContent, password);
-                    fs.writeFileSync(tempPath, Buffer.from(decryptedAttachmentContent));
-                    decryptedContentStr = this.updateAttachmentLinks(decryptedContentStr, attachment.name, mapping.originalName);
-                    processedAttachments++;
-                    if (onProgress) {
-                        onProgress((processedAttachments / totalAttachments) * 100, `正在解密附件 ${processedAttachments}/${totalAttachments}`);
-                    }
-                } catch (error) {
-                    console.error(`[EncryptAll] Failed to decrypt attachment: ${attachment.path}`, error);
-                    throw new Error(`Failed to decrypt attachment ${attachment.path}: ${error.message}`);
-                }
-            }
-            return {
-                decryptedContent: decryptedContentStr,
-                tempFiles,
-                mapObj
-            };
-        } catch (error) {
-            for (const { tempPath } of tempFiles.values()) {
-                if (fs.existsSync(tempPath)) {
-                    fs.unlinkSync(tempPath);
-                }
-            }
-            throw error;
-        }
-    }
-
-    /**
-     * 将解密后的内容写入 vault
-     * @param file 要写入的文件
-     * @param decryptedContent 解密后的内容
-     * @param tempFiles 临时文件信息
-     */
-    async writeDecryptedContent(
-        file: TFile,
-        decryptedContent: string,
-        tempFiles: Map<string, { tempPath: string, originalPath: string, encryptedPath: string }>
-    ): Promise<void> {
-        // 先备份加密附件路径，以便在出现问题时可以恢复
-        const encryptedPaths: string[] = [];
-        const successfullyCreatedAttachments: string[] = [];
-        
-        try {
-            // 1. 写入正文内容
-            await this.app.vault.modify(file, decryptedContent);
-            
-            // 2. 写入附件并删除加密附件（使用更安全的处理方式）
-            for (const { tempPath, originalPath, encryptedPath } of tempFiles.values()) {
-                // 记录加密附件路径，用于错误恢复
-                encryptedPaths.push(encryptedPath);
-                
-                try {
-                    // 读取临时文件内容
-                    const decryptedBuffer = fs.readFileSync(tempPath);
-                    
-                    // 检查原始路径是否已存在文件
-                    const existingFile = this.app.vault.getAbstractFileByPath(originalPath);
-                    if (existingFile instanceof TFile) {
-                        // 如果存在，先删除再创建
-                        await this.app.fileManager.trashFile(existingFile);
-                    }
-                    
-                    // 创建解密后的附件 - 使用.buffer将Buffer转换为ArrayBuffer
-                    await this.app.vault.createBinary(originalPath, decryptedBuffer.buffer);
-                    successfullyCreatedAttachments.push(originalPath);
-                    
-                    // 只有在成功创建解密附件后，才删除加密附件
-                    const encryptedFile = this.app.vault.getAbstractFileByPath(encryptedPath);
-                    if (encryptedFile instanceof TFile) {
-                        await this.app.fileManager.trashFile(encryptedFile);
-                    }
-                    
-                    // 删除临时文件
-                    fs.unlinkSync(tempPath);
-                    console.log(`[EncryptAll] 成功解密并恢复附件: ${originalPath}`);
-                } catch (attachmentError) {
-                    console.error(`[EncryptAll] 处理附件 ${originalPath} 失败:`, attachmentError);
-                    throw new Error(`解密附件失败: ${originalPath} - ${attachmentError.message}`);
-                }
-            }
-            
-            // 清理所有临时文件
-            await this.cleanupAllTempFiles();
-        } catch (error) {
-            // 如果写入失败，记录错误并清理临时文件
-            console.error('[EncryptAll] Error during transactional write:', error);
-            for (const { tempPath } of tempFiles.values()) {
-                if (fs.existsSync(tempPath)) {
-                    fs.unlinkSync(tempPath);
-                }
-            }
-            
-            // 记录更详细的错误信息
-            throw new Error(`写入解密内容失败: ${error.message}`);
-        }
     }
 }

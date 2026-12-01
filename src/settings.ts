@@ -39,13 +39,13 @@ export class EncryptAllSettingTab extends PluginSettingTab {
                 }));
 
         new Setting(containerEl)
-            .setName('Auto Encrypt Timeout')
-            .setDesc('Timeout in seconds before auto-encrypting files')
+            .setName('自动锁定时间 / Auto-lock timeout')
+            .setDesc('内存解锁窗口的空闲秒数（10–86400），磁盘正文始终保持加密。')
             .addText(text => text
                 .setValue(this.plugin.settings.autoEncryptTimeout.toString())
                 .onChange(async (value) => {
-                    const timeout = parseInt(value);
-                    if (!isNaN(timeout)) {
+                    const timeout = Number(value);
+                    if (Number.isInteger(timeout) && timeout >= 10 && timeout <= 86400) {
                         this.plugin.settings.autoEncryptTimeout = timeout;
                         await this.plugin.saveSettings();
                     }
