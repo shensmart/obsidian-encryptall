@@ -1,10 +1,12 @@
-# EncryptAll 2
+# EncryptAll 0.0.2
 
 Obsidian 桌面插件：把 Markdown 正文与附件一起封装为经过认证的密文，在内存中查看、编辑正文，并可完全解密回原路径。
 
-Requires **Obsidian Desktop 1.5.0+**. Version 2 uses authenticated, self-contained encrypted archives. Version 1 files are supported through read-only preview and recovery into a separate directory; their original ciphertext is never overwritten.
+Repository: [shensmart/obsidian-encryptall](https://github.com/shensmart/obsidian-encryptall).
 
-## 与 1.x 的重要区别
+Requires **Obsidian Desktop 1.5.0+**. Plugin version **0.0.2** uses authenticated, self-contained archives with **encryption format v2**. Legacy format v1 files are supported through read-only preview and recovery into a separate directory; their original ciphertext is never overwritten. The plugin version and encryption format version are independent.
+
+## 与旧插件的重要区别
 
 - 新格式为 `ENCRYPTED:2:`，使用 AES-256-GCM、随机 16 字节盐、随机 12 字节 IV、PBKDF2-HMAC-SHA256（600,000 次）。版本、算法、压缩方式和派生参数都经过认证。
 - 正文与全部附件字节保存在同一个加密 `.md` 文件中，原有正文链接不被改写。附件长度与 SHA-256 都会校验，空文件及尾部零字节得到保留。

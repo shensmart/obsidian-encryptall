@@ -1,6 +1,6 @@
 {
   "name": "obsidian-encryptall-plugin",
-  "version": "2.0.0",
+  "version": "0.0.2",
   "description": "A plugin for Obsidian that allows you to encrypt all your files",
   "main": "main.js",
   "scripts": {
